@@ -23,8 +23,8 @@
 HASP signs every audit-log entry with an Ed25519 key — published independently at a well-known URL — and chains them with SHA-256, then anchors the chain's history with RFC 3161 timestamps from an independent TSA. This tool re-runs those seven checks on an export so you don't have to trust HASP's word for it. The same checks can be run by hand from the [manual recipe](https://usehasp.com/trust/verify) — this tool is a convenience, not a trust anchor.
 
 - **One default network call, by design.** The published-key check fetches the tenant's independently-published signing key from `/trust/keys/{tenant_id}` — that fetch is the point, not a leak: it's how the tool avoids trusting the key embedded in the export. Pass `--keys-file` to read that document from disk instead. The TSA anchor check does **not** reach the network by default — it verifies against a bundled FreeTSA root cert — so a fully offline run needs only `--keys-file`.
-<!-- verify:loc core=655 total=3112 -->
-- **Auditable.** The cryptographic primitives — [`merkle.js`](src/merkle.js), [`fold.js`](src/fold.js), [`canonical.js`](src/canonical.js), [`checks/chain.js`](src/checks/chain.js), and [`checks/signature.js`](src/checks/signature.js): the hash chain, the history fold, and the Ed25519 signature math — are 655 lines of plain JS over Node `crypto`. Start there; it's "read it in one sitting." About half of that is [`canonical.js`](src/canonical.js), which reproduces the platform's JSON encoding byte for byte (number formatting, escapes, key order) because `JSON.stringify` does not — see [the canonical form](docs/SCHEMA.md). That's not the *whole* trust boundary, though: [`checks/published-key.js`](src/checks/published-key.js) establishes the key the signature check verifies against — get that wrong and every signature check passes against a forged key — so it belongs on the same reading list, just not in this line count. The rest of `src/` (3,112 lines total) is that published-key resolution plus schema validation, CLI ergonomics, the v1.1 customer-segment envelope variant, and signing-key revocation ([`checks/key-revocation.js`](src/checks/key-revocation.js)) — real functionality, not padding. A CI check (`scripts/check-readme-loc.mjs`, run from the monorepo's `ci-verify.yml`) pins both numbers to the measured source so this claim can't go stale again.
+<!-- verify:loc core=655 total=3623 -->
+- **Auditable.** The cryptographic primitives — [`merkle.js`](src/merkle.js), [`fold.js`](src/fold.js), [`canonical.js`](src/canonical.js), [`checks/chain.js`](src/checks/chain.js), and [`checks/signature.js`](src/checks/signature.js): the hash chain, the history fold, and the Ed25519 signature math — are 655 lines of plain JS over Node `crypto`. Start there; it's "read it in one sitting." About half of that is [`canonical.js`](src/canonical.js), which reproduces the platform's JSON encoding byte for byte (number formatting, escapes, key order) because `JSON.stringify` does not — see [the canonical form](docs/SCHEMA.md). That's not the *whole* trust boundary, though: [`checks/published-key.js`](src/checks/published-key.js) establishes the key the signature check verifies against — get that wrong and every signature check passes against a forged key — so it belongs on the same reading list, just not in this line count. The rest of `src/` (3,623 lines total) is that published-key resolution plus schema validation, CLI ergonomics, the v1.1 customer-segment envelope variant, signing-key revocation ([`checks/key-revocation.js`](src/checks/key-revocation.js)), and the signed export manifest with its ZIP reader ([`checks/manifest.js`](src/checks/manifest.js), [`zip.js`](src/zip.js)) — real functionality, not padding. A CI check (`scripts/check-readme-loc.mjs`, run from the monorepo's `ci-verify.yml`) pins both numbers to the measured source so this claim can't go stale again.
 - **Reproducible.** npm provenance + Sigstore attestation on every release. Same input → same verdict, forever.
 
 <details>
@@ -123,7 +123,7 @@ sudo apt-get install nodejs openssl
 ## Usage
 
 ```
-hasp-verify <export.json | -> [options]
+hasp-verify <signed-audit-export.zip | extracted-dir | audit-export.json | -> [options]
 
 Options:
   --json             Emit machine-readable JSON instead of a human report.
@@ -146,6 +146,12 @@ Options:
   --verbose          Print extra detail (success: summary; failure: full check JSON).
   -h, --help         Show help.
   -v, --version      Show version.
+```
+
+Pass the whole ZIP HASP delivers (or the directory you extracted it into) to verify every file in it, not only the audit entries — see [the export manifest](#the-export-manifest):
+
+```bash
+hasp-verify signed-audit-export.zip
 ```
 
 Read from stdin by passing `-` as the file argument:
@@ -190,6 +196,15 @@ Seven checks, in this order. Any failure stops the run and reports the failing c
 
 8. **Late anchoring** — a token proves an entry existed *by* the token's time, not *at* the entry's own `created_at`. When an attested entry's earliest covering anchor is more than 48 hours later than its `created_at`, the result carries `late_anchoring` (how many entries, the first `seq`, the longest lag) and the CLI prints a `LATE ANCHORING` warning. It does not fail by default — an anchoring outage looks the same — but `--max-anchor-lag <hours>` (`maxAnchorLagHours`) turns a lag beyond your own limit into a failure.
    → *proves rotation isn't the only way to respond to a compromised key: a customer can repudiate a specific key outright, and every already-issued signature under it is re-evaluated against that repudiation instead of being grandfathered in forever.*
+
+### The export manifest
+
+A signed export is a ZIP. Besides `audit-export.json` it carries `audit-log.csv`, optionally `fhir-r4/audit-bundle.json` and `selection.json`, and `ai-transcripts/*`. None of those is covered by an entry signature, so the ZIP also carries `manifest.json`, which lists every other file with its SHA-256 and size. When you pass the ZIP or an extracted directory, one more check runs after the seven above:
+
+8. **Manifest** — the ZIP's file set must equal the manifest's exactly (a missing or an extra file fails; a ZIP that names one file twice is refused), and every file's SHA-256 and size must match. The manifest digest is SHA-256 over `hasp-export-manifest-v1\ntenant_id:<id>\ncreated_at:<iso>\n` followed by one `<sha256> <bytes> <path>\n` line per file, sorted by path in byte order; it must equal `digest` and the TSA anchor's `anchored_data`. The `ed25519` signature over `hasp-export-manifest-v1:<digest>` must verify against the tenant's independently-published key (resolved exactly as in check 3), the manifest's `tenant_id` must equal the envelope's, and its RFC 3161 token is verified as in check 6 (skipped with `--skip-tsa`). A manifest signed under a key published as revoked fails unless its token's `genTime` precedes the revocation.
+   → *proves the CSV, the FHIR bundle and every transcript are exactly the files HASP produced, signed by the tenant's key at a time a TSA attests. An entry signature covers a bare 64-character hash and a manifest signature covers a message starting `hasp-export-manifest-v1:`, so neither can be replayed as the other.*
+
+Passing `audit-export.json` alone verifies the audit entries only; the side files are then unchecked.
 
 By default the TSA check trusts only the bundled trust roots — an export that names its own CA at `tsa_cacert_url` (a value the export itself controls) is rejected with an "untrusted TSA" error unless you pass `--ca-file <path>` to trust a specific CA explicitly, or `--allow-untrusted-tsa` to fetch and trust whatever CA the export names (only for sources you already trust; this re-admits the trust-root circularity the default closes).
 

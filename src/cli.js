@@ -2,22 +2,35 @@
 /**
  * hasp-verify — CLI entrypoint.
  *
- * Usage: hasp-verify <export.json> [--json] [--skip-tsa] [--verbose]
+ * Usage: hasp-verify <export.zip | export-dir | audit-export.json> [--json] [--skip-tsa] [--verbose]
  *
  * Exit codes:
  *   0  VERIFIED
  *   1  FAILED (any check)
  *   2  USAGE error (bad args, missing file)
  */
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { text as readStream } from "node:stream/consumers";
-import { parseExport, VERSION, verifyExport } from "./verify.js";
+import {
+  parseExport,
+  readExportPackage,
+  VERSION,
+  verifyExport,
+  verifyExportPackage,
+} from "./verify.js";
 
 const HELP = `hasp-verify ${VERSION}
 
 Usage:
-  hasp-verify <export.json> [options]
+  hasp-verify <signed-audit-export.zip> [options]
+  hasp-verify <extracted-export-directory> [options]
+  hasp-verify <audit-export.json> [options]
+
+Pass the whole ZIP (or the directory it was extracted into) to verify every
+file in it: the signed manifest (manifest.json) binds the CSV, the FHIR bundle
+and the AI transcripts, and any missing, extra or modified file fails. Passing
+audit-export.json alone verifies the audit entries only.
 
 Options:
   --json             Emit machine-readable JSON instead of a human report.
@@ -75,15 +88,33 @@ async function main(argv) {
     return 2;
   }
 
+  const options = {
+    skipTsa: args.skipTsa,
+    allowUnanchored: args.allowUnanchored,
+    caFile: args.caFile ?? undefined,
+    allowUntrustedTsa: args.allowUntrustedTsa,
+    maxAnchorLagHours: args.maxAnchorLagHours ?? undefined,
+    keysFile: args.keysFile ?? undefined,
+    keysBaseUrl: args.keysBaseUrl ?? undefined,
+  };
+
   let data;
+  /** @type {Map<string, Buffer> | null} */
+  let packageFiles = null;
   try {
-    const raw =
-      args.file === "-"
-        ? await readStream(process.stdin)
-        : await readFile(resolve(args.file), "utf8");
-    // parseExport, not JSON.parse: keeps 64-bit integers exact so entries
-    // carrying one still re-hash.
-    data = parseExport(raw);
+    if (args.file !== "-" && (await isPackage(resolve(args.file)))) {
+      packageFiles = await readExportPackage(resolve(args.file));
+      const envelope = packageFiles.get("audit-export.json");
+      data = envelope ? safeParse(envelope.toString("utf8")) : null;
+    } else {
+      const raw =
+        args.file === "-"
+          ? await readStream(process.stdin)
+          : await readFile(resolve(args.file), "utf8");
+      // parseExport, not JSON.parse: keeps 64-bit integers exact so entries
+      // carrying one still re-hash.
+      data = parseExport(raw);
+    }
   } catch (err) {
     const source = args.file === "-" ? "stdin" : args.file;
     process.stderr.write(`error: could not read or parse ${source}: ${errMessage(err)}\n`);
@@ -92,15 +123,9 @@ async function main(argv) {
 
   let result;
   try {
-    result = await verifyExport(data, {
-      skipTsa: args.skipTsa,
-      allowUnanchored: args.allowUnanchored,
-      caFile: args.caFile ?? undefined,
-      allowUntrustedTsa: args.allowUntrustedTsa,
-      maxAnchorLagHours: args.maxAnchorLagHours ?? undefined,
-      keysFile: args.keysFile ?? undefined,
-      keysBaseUrl: args.keysBaseUrl ?? undefined,
-    });
+    result = packageFiles
+      ? await verifyExportPackage(packageFiles, options)
+      : await verifyExport(data, options);
   } catch (err) {
     process.stderr.write(`error: ${errMessage(err)}\n`);
     return 1;
@@ -112,6 +137,28 @@ async function main(argv) {
     printHuman(result, args.verbose, data);
   }
   return result.ok ? 0 : 1;
+}
+
+/**
+ * A ZIP or a directory is a whole export; anything else is a bare envelope.
+ * @param {string} path
+ */
+async function isPackage(path) {
+  if (path.toLowerCase().endsWith(".zip")) return true;
+  try {
+    return (await stat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** @param {string} text */
+function safeParse(text) {
+  try {
+    return parseExport(text);
+  } catch {
+    return null;
+  }
 }
 
 /** @param {string[]} argv */
@@ -248,6 +295,14 @@ function printHuman(result, verbose, data) {
         );
       }
     }
+  }
+
+  if (c.manifest.ran) {
+    line(c.manifest, (ok) =>
+      ok.genTime
+        ? `manifest binds every file (${ok.files} files, key_id ${ok.key_id}, genTime ${ok.genTime})`
+        : `manifest binds every file (${ok.files} files, key_id ${ok.key_id}; TSA skipped)`,
+    );
   }
 
   process.stdout.write("\n");

@@ -1,10 +1,10 @@
 {
-  "tenant_id": "01m7dgvyr5b5mha3by5y68g5b2",
+  "tenant_id": "01m82bgrcjd00psbtb6jq84k10",
   "keys": [
     {
-      "key_id": "01m7dgvyrya7rtea9ygpb5g7zk",
-      "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAb/jz5v2ugyhGIs14/R7g2CJBiKtAFil0Z6acZTHTwsc=\n-----END PUBLIC KEY-----\n",
-      "published_at": "2026-11-14T17:14:48+00:00",
+      "key_id": "01m82bgrdftavzb6pm606kkzcs",
+      "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAF2cej8/+FQDs/4Tjbn6AcsFL+YB+Jy/EG3ZBb6/WHTw=\n-----END PUBLIC KEY-----\n",
+      "published_at": "2026-11-22T19:25:22+00:00",
       "status": "active"
     }
   ]

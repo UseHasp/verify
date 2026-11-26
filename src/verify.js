@@ -15,14 +15,23 @@
  */
 
 import { readFileSync } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
+import { join } from "node:path";
+import { parseExport } from "./canonical.js";
 import { checkAnchoring } from "./checks/anchoring.js";
 import { checkChain } from "./checks/chain.js";
 import { checkKeyRevocation, earliestCoveringAnchor } from "./checks/key-revocation.js";
+import {
+  checkManifestFiles,
+  checkManifestSignature,
+  MANIFEST_FILENAME,
+} from "./checks/manifest.js";
 import { checkPublishedKey } from "./checks/published-key.js";
 import { checkSchema } from "./checks/schema.js";
 import { checkSegmentAnchoring } from "./checks/segment-anchoring.js";
 import { checkSignatures } from "./checks/signature.js";
 import { checkTsa } from "./checks/tsa.js";
+import { readZip } from "./zip.js";
 
 export { parseExport } from "./canonical.js";
 
@@ -69,7 +78,7 @@ const LATE_ANCHOR_NOTICE_HOURS = 48;
  *
  * @typedef {Object} VerifyResult
  * @property {boolean} ok overall pass/fail
- * @property {{schema: CheckResult, chain: CheckResult, publishedKey: CheckResult, signatures: CheckResult, anchoring: AnchoringCheckResult, tsa: CheckResult, keyRevocation: CheckResult}} checks
+ * @property {{schema: CheckResult, chain: CheckResult, publishedKey: CheckResult, signatures: CheckResult, anchoring: AnchoringCheckResult, tsa: CheckResult, keyRevocation: CheckResult, manifest: CheckResult}} checks `manifest` runs only for a whole export (verifyExportPackage); for a bare audit-export.json it stays `{ran: false}`
  * @property {string | null} lineage_reset_at ISO timestamp when this org's chain lineage was force-reset (a prefix was truncated outside retention maintenance); null when the lineage is intact. When set, everything that verifies does so only for the post-reset history — pre-reset entries are absent and unverifiable.
  * @property {{threshold_hours: number, entries: number, first_seq: number, max_lag_hours: number} | null} late_anchoring set when entries were first time-attested more than the threshold after their created_at: how many, the first such seq, and the longest lag. A token proves an entry existed BY its genTime, not AT its created_at — a long lag means the claimed dates rest on the signer alone for that stretch. Null when every attested entry was anchored promptly, or when the TSA check was skipped.
  * @property {string | null} fold_base the retained chain's fold base (`verification.fold_base` / `.segment_fold_base`) when a retention purge removed a prefix ahead of this export's window; null when the export is fold-complete from genesis. Never fails verification — a lawful purge is expected — but is surfaced loudly: the purged prefix's own history is not attested by this export.
@@ -92,6 +101,7 @@ export async function verifyExport(data, opts = {}) {
       anchoring: { ran: false },
       tsa: { ran: false },
       keyRevocation: { ran: false },
+      manifest: { ran: false },
     },
     lineage_reset_at: null,
     late_anchoring: null,
@@ -321,4 +331,173 @@ function findBackdatedAnchor(entries, bindings, anchors) {
     }
   }
   return null;
+}
+
+/**
+ * Read a whole signed export — the ZIP HASP delivers, or a directory it was
+ * extracted into — as a map of path (with `/` separators) to bytes.
+ *
+ * @param {string} path a `.zip` file or a directory
+ * @returns {Promise<Map<string, Buffer>>}
+ */
+export async function readExportPackage(path) {
+  const info = await stat(path);
+  if (!info.isDirectory()) return readZip(await readFile(path));
+
+  /** @type {Map<string, Buffer>} */
+  const files = new Map();
+  /** @param {string} dir @param {string} prefix */
+  const walk = async (dir, prefix) => {
+    for (const ent of await readdir(dir, { withFileTypes: true })) {
+      const rel = prefix + ent.name;
+      if (ent.isDirectory()) await walk(join(dir, ent.name), `${rel}/`);
+      else files.set(rel, await readFile(join(dir, ent.name)));
+    }
+  };
+  await walk(path, "");
+  return files;
+}
+
+/**
+ * Verify a whole signed export: every check `verifyExport` runs on
+ * `audit-export.json`, plus the signed manifest that binds every other file
+ * in the ZIP (CSV, FHIR bundle, transcripts). A missing, extra or modified
+ * file fails; so does a manifest whose signature does not verify against the
+ * tenant's independently-published key, or whose RFC 3161 token does not
+ * verify (unless `skipTsa`).
+ *
+ * @param {Map<string, Buffer>} files from {@link readExportPackage}
+ * @param {VerifyOptions} [opts]
+ * @returns {Promise<VerifyResult>}
+ */
+export async function verifyExportPackage(files, opts = {}) {
+  /** @param {string} error */
+  const fail = (error) => /** @type {CheckResult} */ ({ ran: true, ok: false, error });
+
+  const manifestBytes = files.get(MANIFEST_FILENAME);
+  const envelopeBytes = files.get("audit-export.json");
+  if (!manifestBytes || !envelopeBytes) {
+    const out = await verifyExport(null, opts);
+    out.checks.manifest = fail(
+      `not a signed export package: ${!manifestBytes ? MANIFEST_FILENAME : "audit-export.json"} is missing`,
+    );
+    return out;
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(manifestBytes.toString("utf8"));
+  } catch (err) {
+    const out = await verifyExport(null, opts);
+    out.checks.manifest = fail(`${MANIFEST_FILENAME} is not valid JSON: ${errMessage(err)}`);
+    return out;
+  }
+
+  const filesResult = checkManifestFiles(manifest, files);
+  let envelope;
+  try {
+    envelope = parseExport(envelopeBytes.toString("utf8"));
+  } catch (err) {
+    envelope = null;
+    if (filesResult.ok) {
+      const out = await verifyExport(null, opts);
+      out.checks.manifest = fail(`audit-export.json is not valid JSON: ${errMessage(err)}`);
+      return out;
+    }
+  }
+
+  const out = await verifyExport(envelope, opts);
+  if (!filesResult.ok) {
+    out.ok = false;
+    out.checks.manifest = fail(filesResult.error);
+    return out;
+  }
+  const m = filesResult.manifest;
+
+  const tenantId = /** @type {any} */ (envelope)?.export?.tenant_id;
+  if (m.tenant_id !== tenantId) {
+    out.ok = false;
+    out.checks.manifest = fail(
+      `manifest is for tenant ${JSON.stringify(m.tenant_id)}, not the export's tenant ${JSON.stringify(tenantId ?? null)}`,
+    );
+    return out;
+  }
+
+  // The manifest's key is resolved exactly as an entry key is: from the
+  // tenant's independently-published keys, never trusting the embedded PEM.
+  const keyResult = await checkPublishedKey(
+    {
+      export: { tenant_id: m.tenant_id },
+      verification: { public_key_pem: m.signature.public_key_pem, key_id: m.signature.key_id },
+    },
+    {
+      fetcher: opts.fetcher,
+      expectedKey: opts.expectedKey,
+      keysFile: opts.keysFile,
+      keysBaseUrl: opts.keysBaseUrl,
+    },
+  );
+  // A single key_id and no keys[] always resolve through the single-key path.
+  if (!keyResult.ok || !("publicKey" in keyResult)) {
+    out.ok = false;
+    out.checks.manifest = fail(
+      `manifest key: ${keyResult.ok ? "not a single published key" : keyResult.error}`,
+    );
+    return out;
+  }
+
+  const sigResult = checkManifestSignature(m, keyResult.publicKey);
+  if (!sigResult.ok) {
+    out.ok = false;
+    out.checks.manifest = fail(sigResult.error);
+    return out;
+  }
+
+  /** @type {string | null} */
+  let genTime = null;
+  if (!opts.skipTsa) {
+    const tsaResult = await checkTsa(
+      { verification: { tsa_anchor_chain: [m.tsa_anchor] } },
+      {
+        fetcher: opts.fetcher,
+        opensslPath: opts.opensslPath,
+        caFile: opts.caFile,
+        allowUntrustedTsa: opts.allowUntrustedTsa,
+      },
+    );
+    if (!tsaResult.ok) {
+      out.ok = false;
+      out.checks.manifest = fail(`manifest TSA anchor: ${tsaResult.error}`);
+      return out;
+    }
+    genTime = tsaResult.anchors[0]?.genTime ?? null;
+  }
+
+  // A manifest signed under a key revoked later is still evidence only if its
+  // timestamp proves it was signed before the revocation.
+  if (keyResult.status.status === "revoked") {
+    const revokedAt = Date.parse(keyResult.status.revoked_at ?? "");
+    if (genTime === null || Number.isNaN(revokedAt) || !(Date.parse(genTime) < revokedAt)) {
+      out.ok = false;
+      out.checks.manifest = fail(
+        `manifest was signed under key ${m.signature.key_id}, revoked at ${keyResult.status.revoked_at}, ` +
+          "and no verified timestamp proves it was signed before the revocation",
+      );
+      return out;
+    }
+  }
+
+  out.checks.manifest = {
+    ran: true,
+    ok: true,
+    files: filesResult.count,
+    key_id: m.signature.key_id,
+    genTime,
+  };
+  return out;
+}
+
+/** @param {unknown} err */
+function errMessage(err) {
+  return err instanceof Error ? err.message : String(err);
 }

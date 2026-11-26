@@ -137,6 +137,12 @@ export interface VerifyResult {
     signatures: CheckResult;
     anchoring: AnchoringResult;
     tsa: CheckResult;
+    keyRevocation: CheckResult;
+    /**
+     * The signed export manifest binding every file in the ZIP. Runs only
+     * under {@link verifyExportPackage}; `{ran: false}` for a bare envelope.
+     */
+    manifest: CheckResult;
   };
   /**
    * ISO timestamp when this org's chain lineage was force-reset (a prefix was
@@ -163,6 +169,22 @@ export interface VerifyResult {
  *   (expectedKey / keysFile / keysBaseUrl).
  */
 export function verifyExport(data: unknown, opts?: VerifyOptions): Promise<VerifyResult>;
+
+/**
+ * Read a whole signed export — the ZIP HASP delivers, or the directory it was
+ * extracted into — as a map of path (`/` separators) to bytes.
+ */
+export function readExportPackage(path: string): Promise<Map<string, Buffer>>;
+
+/**
+ * Verify a whole signed export: every check {@link verifyExport} runs on
+ * `audit-export.json`, plus the signed, RFC 3161-anchored `manifest.json`
+ * that binds every other file. A missing, extra or modified file fails.
+ */
+export function verifyExportPackage(
+  files: Map<string, Buffer>,
+  opts?: VerifyOptions,
+): Promise<VerifyResult>;
 
 /**
  * Parse audit-export JSON text without losing integers above 2^53: such
