@@ -3,6 +3,7 @@
  * hasp-verify — CLI entrypoint.
  *
  * Usage: hasp-verify <export.zip | export-dir | audit-export.json> [--json] [--skip-tsa] [--verbose]
+ *        hasp-verify <partition.jsonl.gz>... [--json] [--keys-file <p>]
  *
  * Exit codes:
  *   0  VERIFIED
@@ -13,11 +14,13 @@ import { readFile, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { text as readStream } from "node:stream/consumers";
 import {
+  isStreamPartitionPath,
   parseExport,
   readExportPackage,
   VERSION,
   verifyExport,
   verifyExportPackage,
+  verifyStreamPartitions,
 } from "./verify.js";
 
 const HELP = `hasp-verify ${VERSION}
@@ -26,11 +29,18 @@ Usage:
   hasp-verify <signed-audit-export.zip> [options]
   hasp-verify <extracted-export-directory> [options]
   hasp-verify <audit-export.json> [options]
+  hasp-verify <partition.jsonl.gz>... [options]
 
 Pass the whole ZIP (or the directory it was extracted into) to verify every
 file in it: the signed manifest (manifest.json) binds the CSV, the FHIR bundle
 and the AI transcripts, and any missing, extra or modified file fails. Passing
 audit-export.json alone verifies the audit entries only.
+
+Pass one or more audit stream partitions (the hourly .jsonl.gz objects audit
+delivery writes to object storage), oldest first, to verify every event's
+signature against the published keys and the chain linkage across them. A
+partition carries no timestamp token and does not let content hashes be
+recomputed; a signed export is the full proof of a range.
 
 Options:
   --json             Emit machine-readable JSON instead of a human report.
@@ -87,6 +97,13 @@ async function main(argv) {
     process.stderr.write(HELP);
     return 2;
   }
+  if (args.extra.length > 0 && !args.files.every((f) => isStreamPartitionPath(f))) {
+    process.stderr.write(`error: unexpected positional argument ${args.extra[0]}\n`);
+    return 2;
+  }
+  if (args.file !== "-" && isStreamPartitionPath(args.file)) {
+    return verifyPartitions(args);
+  }
 
   const options = {
     skipTsa: args.skipTsa,
@@ -140,6 +157,71 @@ async function main(argv) {
 }
 
 /**
+ * @param {ReturnType<typeof parseArgs>} args
+ */
+async function verifyPartitions(args) {
+  const partitions = [];
+  for (const file of args.files) {
+    try {
+      partitions.push({ name: file, bytes: await readFile(resolve(file)) });
+    } catch (err) {
+      process.stderr.write(`error: could not read ${file}: ${errMessage(err)}\n`);
+      return 2;
+    }
+  }
+  let result;
+  try {
+    result = await verifyStreamPartitions(partitions, {
+      keysFile: args.keysFile ?? undefined,
+      keysBaseUrl: args.keysBaseUrl ?? undefined,
+    });
+  } catch (err) {
+    process.stderr.write(`error: ${errMessage(err)}\n`);
+    return 1;
+  }
+  if (args.json) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+  const c = result.checks;
+  line(
+    c.schema,
+    (ok) =>
+      `partitions parsed (${ok.count} lines in ${partitions.length} file${partitions.length === 1 ? "" : "s"})`,
+  );
+  line(c.tenant, (ok) => `one tenant (${ok.tenant_id})`);
+  line(
+    c.chain,
+    (ok) => `chain linked (${ok.count} events, ${result.first_event_id} → ${result.last_event_id})`,
+  );
+  line(
+    c.publishedKey,
+    (ok) => `published keys match (${/** @type {string[]} */ (ok.key_ids).join(", ")})`,
+  );
+  line(c.signatures, (ok) => `signatures verified (${ok.count} / ${ok.count})`);
+  if (result.duplicates > 0) {
+    process.stdout.write(
+      `  — ${result.duplicates} redelivered duplicate${result.duplicates === 1 ? "" : "s"} collapsed\n`,
+    );
+  }
+  for (const keyId of result.unchecked_revocation) {
+    process.stdout.write(
+      `⚠ REVOCATION NOT CHECKED for key ${keyId}: the trust root carries no status for it\n`,
+    );
+  }
+  process.stdout.write("\n");
+  process.stdout.write(result.ok ? "VERIFIED.\n" : "FAILED.\n");
+  if (result.ok) {
+    process.stdout.write(
+      "\nA partition proves its events were signed by the tenant and are a contiguous piece of\n" +
+        "its chain. It carries no timestamp, and content hashes are not recomputed from it; verify\n" +
+        "a signed export of the same range for the full proof.\n",
+    );
+  }
+  return result.ok ? 0 : 1;
+}
+
+/**
  * A ZIP or a directory is a whole export; anything else is a bare envelope.
  * @param {string} path
  */
@@ -163,9 +245,11 @@ function safeParse(text) {
 
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{file: string | null, json: boolean, skipTsa: boolean, allowUnanchored: boolean, caFile: string | null, allowUntrustedTsa: boolean, keysFile: string | null, keysBaseUrl: string | null, maxAnchorLagHours: number | null, verbose: boolean, help: boolean, version: boolean}} */
+  /** @type {{file: string | null, files: string[], extra: string[], json: boolean, skipTsa: boolean, allowUnanchored: boolean, caFile: string | null, allowUntrustedTsa: boolean, keysFile: string | null, keysBaseUrl: string | null, maxAnchorLagHours: number | null, verbose: boolean, help: boolean, version: boolean}} */
   const out = {
     file: null,
+    files: [],
+    extra: [],
     json: false,
     skipTsa: false,
     allowUnanchored: false,
@@ -236,6 +320,10 @@ function parseArgs(argv) {
       process.exit(2);
     } else if (!out.file) {
       out.file = a;
+      out.files.push(a);
+    } else if (out.file !== "-") {
+      out.files.push(a);
+      out.extra.push(a);
     } else {
       process.stderr.write(`error: unexpected positional argument ${a}\n`);
       process.exit(2);
@@ -302,6 +390,14 @@ function printHuman(result, verbose, data) {
       ok.genTime
         ? `manifest binds every file (${ok.files} files, key_id ${ok.key_id}, genTime ${ok.genTime})`
         : `manifest binds every file (${ok.files} files, key_id ${ok.key_id}; TSA skipped)`,
+    );
+  }
+
+  if (c.archiveSeals.ran) {
+    line(c.archiveSeals, (/** @type {any} */ ok) =>
+      ok.attested
+        ? `archive seals: ${ok.seals} sealed object(s) cover all ${ok.entries} entries; each content hash is timestamped (earliest ${ok.attested.map((/** @type {any} */ a) => a.genTime).sort()[0]}, ${ok.attested.reduce((/** @type {number} */ n, /** @type {any} */ a) => n + a.renewals, 0)} renewal(s))`
+        : `archive seals: ${ok.seals} sealed object(s) cover all ${ok.entries} entries (timestamps skipped)`,
     );
   }
 

@@ -19,6 +19,7 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { parseExport } from "./canonical.js";
 import { checkAnchoring } from "./checks/anchoring.js";
+import { ARCHIVE_SEALS_FILENAME, checkArchiveSeals } from "./checks/archive-seals.js";
 import { checkChain } from "./checks/chain.js";
 import { checkKeyRevocation, earliestCoveringAnchor } from "./checks/key-revocation.js";
 import {
@@ -34,6 +35,7 @@ import { checkTsa } from "./checks/tsa.js";
 import { readZip } from "./zip.js";
 
 export { parseExport } from "./canonical.js";
+export { isStreamPartitionPath, parseStreamPartition, verifyStreamPartitions } from "./stream.js";
 
 const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
@@ -78,7 +80,7 @@ const LATE_ANCHOR_NOTICE_HOURS = 48;
  *
  * @typedef {Object} VerifyResult
  * @property {boolean} ok overall pass/fail
- * @property {{schema: CheckResult, chain: CheckResult, publishedKey: CheckResult, signatures: CheckResult, anchoring: AnchoringCheckResult, tsa: CheckResult, keyRevocation: CheckResult, manifest: CheckResult}} checks `manifest` runs only for a whole export (verifyExportPackage); for a bare audit-export.json it stays `{ran: false}`
+ * @property {{schema: CheckResult, chain: CheckResult, publishedKey: CheckResult, signatures: CheckResult, anchoring: AnchoringCheckResult, tsa: CheckResult, keyRevocation: CheckResult, manifest: CheckResult, archiveSeals: CheckResult}} checks `manifest` runs only for a whole export (verifyExportPackage); for a bare audit-export.json it stays `{ran: false}`; `archiveSeals` runs only for a restore of archived history (a package with archive-seals.json)
  * @property {string | null} lineage_reset_at ISO timestamp when this org's chain lineage was force-reset (a prefix was truncated outside retention maintenance); null when the lineage is intact. When set, everything that verifies does so only for the post-reset history — pre-reset entries are absent and unverifiable.
  * @property {{threshold_hours: number, entries: number, first_seq: number, max_lag_hours: number} | null} late_anchoring set when entries were first time-attested more than the threshold after their created_at: how many, the first such seq, and the longest lag. A token proves an entry existed BY its genTime, not AT its created_at — a long lag means the claimed dates rest on the signer alone for that stretch. Null when every attested entry was anchored promptly, or when the TSA check was skipped.
  * @property {string | null} fold_base the retained chain's fold base (`verification.fold_base` / `.segment_fold_base`) when a retention purge removed a prefix ahead of this export's window; null when the export is fold-complete from genesis. Never fails verification — a lawful purge is expected — but is surfaced loudly: the purged prefix's own history is not attested by this export.
@@ -102,6 +104,7 @@ export async function verifyExport(data, opts = {}) {
       tsa: { ran: false },
       keyRevocation: { ran: false },
       manifest: { ran: false },
+      archiveSeals: { ran: false },
     },
     lineage_reset_at: null,
     late_anchoring: null,
@@ -406,7 +409,16 @@ export async function verifyExportPackage(files, opts = {}) {
     }
   }
 
-  const out = await verifyExport(envelope, opts);
+  // A restore of archived history (an Enterprise contract's extended
+  // retention) carries its sealed objects. The entries in it sit in a part of
+  // the chain no chain anchor reaches, so each seal's own timestamp is their
+  // evidence of existence: the ordinary anchoring check is told to accept
+  // their absence, and the seals are verified below in its place.
+  const hasArchiveSeals = files.has(ARCHIVE_SEALS_FILENAME);
+  const out = await verifyExport(
+    envelope,
+    hasArchiveSeals ? { ...opts, allowUnanchored: true } : opts,
+  );
   if (!filesResult.ok) {
     out.ok = false;
     out.checks.manifest = fail(filesResult.error);
@@ -494,6 +506,12 @@ export async function verifyExportPackage(files, opts = {}) {
     key_id: m.signature.key_id,
     genTime,
   };
+
+  if (hasArchiveSeals) {
+    const sealsResult = await checkArchiveSeals(envelope, files, opts);
+    out.checks.archiveSeals = { ran: true, ...sealsResult };
+    if (!sealsResult.ok) out.ok = false;
+  }
   return out;
 }
 

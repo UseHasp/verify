@@ -143,6 +143,13 @@ export interface VerifyResult {
      * under {@link verifyExportPackage}; `{ran: false}` for a bare envelope.
      */
     manifest: CheckResult;
+    /**
+     * The sealed archive objects of a restore of archived history
+     * (`archive-seals.json`): their hashes, that they hold every restored
+     * entry, and the RFC 3161 token chain over each. Runs only under
+     * {@link verifyExportPackage} for a package that carries the file.
+     */
+    archiveSeals: CheckResult;
   };
   /**
    * ISO timestamp when this org's chain lineage was force-reset (a prefix was
@@ -193,3 +200,49 @@ export function verifyExportPackage(
  * holds one could not be re-hashed.
  */
 export function parseExport(text: string): unknown;
+
+export interface StreamVerifyResult {
+  ok: boolean;
+  kind: "stream";
+  tenant_id: string | null;
+  /** Distinct events verified, after identical redelivered copies collapse. */
+  events: number;
+  /** Identical copies dropped (delivery is at-least-once). */
+  duplicates: number;
+  first_event_id: string | null;
+  last_event_id: string | null;
+  checks: {
+    schema: CheckResult;
+    tenant: CheckResult;
+    chain: CheckResult;
+    publishedKey: CheckResult;
+    signatures: CheckResult;
+  };
+  /** Keys whose trust root carries no revocation status. */
+  unchecked_revocation: string[];
+}
+
+/** True for a `.jsonl` or `.jsonl.gz` path — an audit stream partition. */
+export function isStreamPartitionPath(path: string): boolean;
+
+/**
+ * Parse one audit stream partition (gzipped or plain JSON Lines of OCSF
+ * events) into rows of `{name, line, tenant, event}`, where `event` is the
+ * line's `unmapped.hasp_event`.
+ */
+export function parseStreamPartition(
+  bytes: Buffer,
+  name: string,
+): Array<{ name: string; line: number; tenant: string | null; event: unknown }>;
+
+/**
+ * Verify audit stream partitions passed in chain order (oldest first): every
+ * event's Ed25519 signature against the tenant's published key, and the
+ * `previous_hash` linkage across all of them. A partition carries no RFC 3161
+ * token and the API shape rather than the canonical record, so it proves no
+ * time and does not recompute content hashes — a signed export does both.
+ */
+export function verifyStreamPartitions(
+  partitions: Array<{ name: string; bytes: Buffer }>,
+  opts?: Pick<VerifyOptions, "expectedKey" | "keysFile" | "keysBaseUrl" | "fetcher">,
+): Promise<StreamVerifyResult>;

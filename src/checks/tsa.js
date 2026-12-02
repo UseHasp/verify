@@ -70,7 +70,7 @@ let bundledRootsCache = null;
  *
  * @returns {Promise<Array<{name: string, bytes: Buffer}>>}
  */
-function loadBundledRoots() {
+export function loadBundledRoots() {
   if (!bundledRootsCache) {
     bundledRootsCache = (async () => {
       const names = (await readdir(ROOTS_DIR)).filter((n) => n.endsWith(".pem")).sort();
@@ -95,7 +95,7 @@ function loadBundledRoots() {
 }
 
 /**
- * @param {{verification: {tsa_anchor_chain: any[]}}} data
+ * @param {{verification: {tsa_anchor_chain: any[]}}} data  each anchor may carry `verify_at` (Unix seconds): the moment its signer certificate is validated at, instead of now
  * @param {{fetcher?: typeof fetch, opensslPath?: string, caFile?: string, allowUntrustedTsa?: boolean}} [opts]
  * @returns {Promise<{ok: true, anchors: Array<{tsa_url: string, output: string, genTime: string}>} | {ok: false, error: string}>}
  */
@@ -166,6 +166,10 @@ export async function checkTsa(data, opts = {}) {
           caPath,
           "-digest",
           anchor.anchored_data,
+          // Validate the signer's certificate at an earlier moment than now:
+          // a renewed token chain proves each token was still valid when its
+          // successor was issued (see ./archive-seals.js).
+          ...(anchor.verify_at === undefined ? [] : ["-attime", String(anchor.verify_at)]),
         ]);
         // openssl ts -verify writes "Verification: OK" to stderr on success,
         // but newer builds occasionally route it to stdout. Inspect both.
@@ -248,7 +252,7 @@ function describeFailure(usingDefaultBundledRoot, detail) {
  * @param {string} tsrPath
  * @returns {Promise<string | null>}
  */
-async function parseGenTime(exec, openssl, tsrPath) {
+export async function parseGenTime(exec, openssl, tsrPath) {
   const tokenPath = `${tsrPath}.token`;
   let stdout;
   try {
@@ -294,7 +298,7 @@ async function fetchCacert(fetcher, url) {
 }
 
 /** @param {string} openssl */
-async function assertOpenssl(openssl) {
+export async function assertOpenssl(openssl) {
   try {
     await execFileP(openssl, ["version"]);
   } catch {
@@ -305,6 +309,6 @@ async function assertOpenssl(openssl) {
 }
 
 /** @param {unknown} err */
-function errMessage(err) {
+export function errMessage(err) {
   return err instanceof Error ? err.message : String(err);
 }

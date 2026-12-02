@@ -119,7 +119,7 @@ An object whose keys are exactly `0..n-1` — including an empty object — is e
 
 ## Export manifest — `manifest.json`, `manifest_version` `1.0`
 
-A signed export is delivered as a ZIP. `audit-export.json` (the shape above) is one file in it; the others (`audit-log.csv`, `fhir-r4/audit-bundle.json`, `selection.json`, `ai-transcripts/*`, depending on what was requested) are bound by `manifest.json`. The authoritative validator is [`src/checks/manifest.js`](../src/checks/manifest.js).
+A signed export is delivered as a ZIP. `audit-export.json` (the shape above) is one file in it; the others (`audit-log.csv`, `fhir-r4/audit-bundle.json`, `selection.json`, `ai-transcripts/*`, `rule-decisions.json`, depending on what was requested) are bound by `manifest.json`. The authoritative validator is [`src/checks/manifest.js`](../src/checks/manifest.js).
 
 ```json
 {

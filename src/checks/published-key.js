@@ -205,7 +205,7 @@ async function checkPublishedKeysMulti(data, opts) {
  * @param {PublishedKeyOptions} opts
  * @returns {Promise<{ok: true, pem: string, source: string, status?: "active" | "retired" | "revoked", revoked_at?: string | null} | {ok: false, error: string}>}
  */
-async function resolveTrustedKey(data, keyId, opts) {
+export async function resolveTrustedKey(data, keyId, opts) {
   // 1. Explicit PEM — highest priority, fully offline. Carries no revocation
   // status (a bare PEM has none); a key resolved this way is never treated
   // as revoked by the key-revocation check.
